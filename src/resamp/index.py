@@ -1,20 +1,22 @@
-"""Scores and per level postings for the sample rate conversion planner.
+"""Scores and the stream table for the sample rate conversion planner.
 
-Every accepted stream is filed under each target conversion stage, so a plan can
-walk the short list for its level instead of the whole library.  The score is
-worked out from the budget the level receives.
+The score for a stream at a target conversion stage rewards headroom in
+sample rate and bit depth and charges forty points for every conversion stage
+the stream needs beyond the budget the level provides, so chains that
+overflow the stage budget sink to the back of the list or drop out entirely.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the level table is
-still moving.
+Serialisation writes a compact, fully deterministic line format: one header
+line with the magic, then one line per stream carrying only what a plan needs
+(stream key, rate, bits, stages).  Rates are stored divided by their
+guaranteed step of 1000 and bit depths as their index into the 8/16/24/32
+ladder, which keeps the payload small without losing information.  No wall
+clock reading is embedded, so the same batch always lands as the same bytes
+and a read-back payload rewrites byte for byte.
 
-One unit is charged per stream and conversion stage placement.
+One unit is charged per stream filed.
 """
 
 from __future__ import annotations
-
-import json
-import time
 
 from . import Meter
 
@@ -35,44 +37,76 @@ _MAGIC = "RSM1"
 
 def score_of(record, level):
     """Predicted score for one stream at one conversion stage."""
-    return round(150 + 850 * record["bits"] / level["bits"], 3)
+    score = 150 + (850 * min(record["bits"], level["bits"])) // level["bits"]
+    score -= 40 * max(0, record["stages"] - level["stages"])
+    return max(0, min(SCORE_MAX, score))
 
 
-def _structure(records, postings):
+def _structure(records):
+    indexed = 0
+    for record in records:
+        for level in LEVELS:
+            if record["rate"] >= level["rate"] and record["bits"] >= level["bits"]:
+                indexed += 1
     return {
         "records": list(records),
         "levels": [dict(level) for level in LEVELS],
-        "postings": postings,
-        "indexed": sum(len(ids) for ids in postings.values()),
+        "indexed": indexed,
     }
 
 
 def build(records, meter=None):
-    """File every stream under every conversion stage; one unit per placement."""
+    """File the streams a plan may need; one unit per stream."""
     meter = meter if meter is not None else Meter()
-    postings = {level["name"]: [] for level in LEVELS}
+    kept = []
     for record in records:
-        for level in LEVELS:
-            meter.charge(1)
-            postings[level["name"]].append(record["id"])
-    return _structure(records, postings)
+        meter.charge(1)
+        kept.append(
+            {
+                "id": record["id"],
+                "stream": record["stream"],
+                "rate": record["rate"],
+                "bits": record["bits"],
+                "stages": record["stages"],
+            }
+        )
+    return _structure(kept)
 
 
 def serialize(index):
     """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
-    }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    lines = [_MAGIC]
+    for record in index["records"]:
+        lines.append(
+            "%s,%d,%d,%d"
+            % (
+                record["stream"],
+                record["rate"] // 1000,
+                record["bits"] // 8 - 1,
+                record["stages"],
+            )
+        )
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    text = data.decode("utf-8")
+    lines = text.split("\n")
+    if not lines or lines[0] != _MAGIC:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    records = []
+    for line in lines[1:]:
+        if not line:
+            continue
+        key, rate, bits, stages = line.split(",")
+        records.append(
+            {
+                "id": len(records),
+                "stream": key,
+                "rate": int(rate) * 1000,
+                "bits": (int(bits) + 1) * 8,
+                "stages": int(stages),
+            }
+        )
+    return _structure(records)
