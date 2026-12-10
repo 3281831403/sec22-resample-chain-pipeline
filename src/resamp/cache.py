@@ -1,16 +1,16 @@
 """Bounded store for assembled plan results.
 
-The key of an entry is the conversion stage and the limit: the two things that
-decide how long a result list may be.  When the store is full one resident is
-dropped so a burst of distinct requests cannot grow it without bound; picking the
-victim at random keeps admission unbiased when the popularity of requests shifts.
+The key of an entry is the full request — conversion stage, score floor and
+limit — because all three decide what the answer is.  A store with zero
+capacity holds nothing at all.  When the store is full the smallest key is
+dropped, so a burst of distinct requests cannot grow it without bound and the
+victim choice is deterministic: replaying the same traffic always leaves the
+same residents behind.
 
-Values are handed back exactly as they were stored.
+Values are handed back as copies, so a caller can never rewrite a resident.
 """
 
 from __future__ import annotations
-
-import random
 
 
 class Cache:
@@ -24,7 +24,7 @@ class Cache:
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("stage"), spec.get("limit"))
+        return (spec.get("stage"), spec.get("min_score"), spec.get("limit"))
 
     def get(self, spec):
         key = self.key_of(spec)
@@ -35,10 +35,12 @@ class Cache:
         return None
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
+        if key not in self._data:
+            while len(self._data) >= self.capacity:
+                del self._data[min(self._data)]
         self._data[key] = value
 
     def stats(self):
